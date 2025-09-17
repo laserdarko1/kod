@@ -1,0 +1,1923 @@
+import discord
+from discord.ext import commands
+from discord import Embed, ButtonStyle, Interaction
+from discord.ui import View, Button, Select, Modal, TextInput
+import json, asyncio, os, datetime
+import threading
+import functools
+import aiosqlite
+from dotenv import load_dotenv
+import logging
+from typing import Optional, List, Dict, Any
+
+# -------- CONFIG --------
+load_dotenv()  # Load .env if it exists
+TOKEN = os.getenv("DISCORD_BOT_TOKEN")
+if not TOKEN:
+    print("ERROR: DISCORD_BOT_TOKEN environment variable not found!")
+    exit(1)
+
+# Setup logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Default values for fallback
+DEFAULT_POINT_VALUES = {
+    "Ultra Speaker Express": 8,
+    "Ultra Gramiel Express": 7,
+    "4-Man Ultra Daily Express": 4,
+    "7-Man Ultra Daily Express": 7,
+    "Ultra Weekly Express": 12,
+    "Grim Express": 10,
+    "Daily Temple Express": 6
+}
+
+DEFAULT_HELPER_SLOTS = {
+    "7-Man Ultra Daily Express": 6,
+    "Grim Express": 6
+}
+DEFAULT_SLOTS = 3
+DEFAULT_REQUESTOR_POINTS = 1  # FEATURE 8: Requestor points
+
+intents = discord.Intents.all()
+bot = commands.Bot(command_prefix="!", intents=intents)
+bot.remove_command('help')
+
+# ====== ENHANCED DATABASE MANAGER WITH NEW FEATURES ======
+class DatabaseManager:
+    def __init__(self, db_path: str = "ticket_bot.db"):
+        self.db_path = db_path
+    
+    async def initialize_database(self):
+        """Initialize all database tables"""
+        async with aiosqlite.connect(self.db_path) as db:
+            # Original tables with enhancements
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS server_configs (
+                    guild_id INTEGER PRIMARY KEY,
+                    ticket_category_id INTEGER,
+                    transcript_channel_id INTEGER,
+                    guidelines_channel_id INTEGER,
+                    helper_role_id INTEGER,
+                    viewer_role_id INTEGER,
+                    blocked_role_id INTEGER,
+                    reward_role_id INTEGER,
+                    requestor_points INTEGER DEFAULT 1,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            
+            # Admin roles table
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS admin_roles (
+                    guild_id INTEGER,
+                    role_id INTEGER,
+                    PRIMARY KEY (guild_id, role_id)
+                )
+            ''')
+            
+            # Point values table
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS point_values (
+                    guild_id INTEGER,
+                    activity_name TEXT,
+                    points INTEGER,
+                    PRIMARY KEY (guild_id, activity_name)
+                )
+            ''')
+            
+            # Helper slots table
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS helper_slots (
+                    guild_id INTEGER,
+                    activity_name TEXT,
+                    slots INTEGER,
+                    PRIMARY KEY (guild_id, activity_name)
+                )
+            ''')
+            
+            # Custom commands table
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS custom_commands (
+                    guild_id INTEGER,
+                    command_name TEXT,
+                    content TEXT,
+                    image_url TEXT,
+                    PRIMARY KEY (guild_id, command_name)
+                )
+            ''')
+            
+            # FEATURE 1 & 5: Enhanced tickets table
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS tickets (
+                    ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER,
+                    channel_id INTEGER,
+                    user_id INTEGER,
+                    ticket_number INTEGER,
+                    ticket_name TEXT,
+                    status TEXT DEFAULT 'open',
+                    rewarded BOOLEAN DEFAULT 0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    closed_at TIMESTAMP,
+                    closed_by INTEGER
+                )
+            ''')
+            
+            # FEATURE 1: Ticket counter table
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS ticket_counters (
+                    guild_id INTEGER PRIMARY KEY,
+                    current_number INTEGER DEFAULT 0,
+                    last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            
+            # Enhanced user points table
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS user_points (
+                    guild_id INTEGER,
+                    user_id INTEGER,
+                    points INTEGER DEFAULT 0,
+                    tickets_helped INTEGER DEFAULT 0,
+                    tickets_created INTEGER DEFAULT 0,
+                    PRIMARY KEY (guild_id, user_id)
+                )
+            ''')
+            
+            # Original tables
+            await db.execute('''
+                CREATE TABLE IF NOT EXISTS rules (
+                    guild_id INTEGER,
+                    rule_type TEXT,
+                    content TEXT,
+                    PRIMARY KEY (guild_id, rule_type)
+                )
+            ''')
+            
+            await db.commit()
+            logger.info("Database initialized successfully")
+
+    # FEATURE 1: Smart ticket numbering with reset
+    async def get_next_ticket_number(self, guild_id: int) -> int:
+        """Get next ticket number, reset to 1 if no open/hidden tickets"""
+        async with aiosqlite.connect(self.db_path) as db:
+            # Check if there are any open or hidden tickets
+            async with db.execute(
+                "SELECT COUNT(*) FROM tickets WHERE guild_id = ? AND status IN ('open', 'hidden')",
+                (guild_id,)
+            ) as cursor:
+                result = await cursor.fetchone()
+                open_count = result[0] if result else 0
+            
+            if open_count == 0:
+                # No open/hidden tickets, reset to 1
+                await db.execute('''
+                    INSERT OR REPLACE INTO ticket_counters (guild_id, current_number, last_updated)
+                    VALUES (?, 1, CURRENT_TIMESTAMP)
+                ''', (guild_id,))
+                await db.commit()
+                return 1
+            else:
+                # Get current counter and increment
+                async with db.execute(
+                    "SELECT current_number FROM ticket_counters WHERE guild_id = ?", (guild_id,)
+                ) as cursor:
+                    result = await cursor.fetchone()
+                    current = result[0] if result else 0
+                
+                next_number = current + 1
+                await db.execute('''
+                    INSERT OR REPLACE INTO ticket_counters (guild_id, current_number, last_updated)
+                    VALUES (?, ?, CURRENT_TIMESTAMP)
+                ''', (guild_id, next_number))
+                await db.commit()
+                return next_number
+
+    # All your original database methods preserved
+    async def get_server_config(self, guild_id: int):
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT * FROM server_configs WHERE guild_id = ?", (guild_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+                if row:
+                    columns = [description[0] for description in cursor.description]
+                    return dict(zip(columns, row))
+                return None
+    
+    async def update_server_config(self, guild_id: int, **kwargs):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute('INSERT OR IGNORE INTO server_configs (guild_id) VALUES (?)', (guild_id,))
+            
+            if kwargs:
+                set_clause = ", ".join([f"{key} = ?" for key in kwargs.keys()])
+                values = list(kwargs.values()) + [guild_id]
+                await db.execute(f'UPDATE server_configs SET {set_clause} WHERE guild_id = ?', values)
+            
+            await db.commit()
+
+    async def get_admin_roles(self, guild_id: int) -> List[int]:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT role_id FROM admin_roles WHERE guild_id = ?", (guild_id,)) as cursor:
+                rows = await cursor.fetchall()
+                return [row[0] for row in rows]
+    
+    async def set_admin_roles(self, guild_id: int, role_ids: List[int]):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("DELETE FROM admin_roles WHERE guild_id = ?", (guild_id,))
+            for role_id in role_ids:
+                await db.execute("INSERT INTO admin_roles (guild_id, role_id) VALUES (?, ?)", (guild_id, role_id))
+            await db.commit()
+
+    async def get_point_values(self, guild_id: int) -> Dict[str, int]:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT activity_name, points FROM point_values WHERE guild_id = ?", (guild_id,)) as cursor:
+                rows = await cursor.fetchall()
+                return {row[0]: row[1] for row in rows}
+    
+    async def set_point_values(self, guild_id: int, point_values: Dict[str, int]):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("DELETE FROM point_values WHERE guild_id = ?", (guild_id,))
+            for activity, points in point_values.items():
+                await db.execute("INSERT INTO point_values (guild_id, activity_name, points) VALUES (?, ?, ?)", (guild_id, activity, points))
+            await db.commit()
+
+    async def get_helper_slots(self, guild_id: int) -> Dict[str, int]:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT activity_name, slots FROM helper_slots WHERE guild_id = ?", (guild_id,)) as cursor:
+                rows = await cursor.fetchall()
+                return {row[0]: row[1] for row in rows}
+    
+    async def set_helper_slots(self, guild_id: int, helper_slots: Dict[str, int]):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("DELETE FROM helper_slots WHERE guild_id = ?", (guild_id,))
+            for activity, slots in helper_slots.items():
+                await db.execute("INSERT INTO helper_slots (guild_id, activity_name, slots) VALUES (?, ?, ?)", (guild_id, activity, slots))
+            await db.commit()
+
+    async def get_custom_command(self, guild_id: int, command_name: str):
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT content, image_url FROM custom_commands WHERE guild_id = ? AND command_name = ?", (guild_id, command_name)) as cursor:
+                row = await cursor.fetchone()
+                if row:
+                    return {"content": row[0], "image_url": row[1]}
+                return None
+    
+    async def set_custom_command(self, guild_id: int, command_name: str, content: str, image_url: str = ""):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute('INSERT OR REPLACE INTO custom_commands (guild_id, command_name, content, image_url) VALUES (?, ?, ?, ?)', 
+                           (guild_id, command_name, content, image_url))
+            await db.commit()
+
+    async def set_custom_rule(self, guild_id: int, rule_type: str, content: str):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute('INSERT OR REPLACE INTO rules (guild_id, rule_type, content) VALUES (?, ?, ?)', 
+                           (guild_id, rule_type, content))
+            await db.commit()
+
+    # FEATURE 6: Enhanced leaderboard methods
+    async def get_leaderboard(self, guild_id: int, limit: int = None, offset: int = 0):
+        async with aiosqlite.connect(self.db_path) as db:
+            query = 'SELECT user_id, points, tickets_helped, tickets_created FROM user_points WHERE guild_id = ? AND points > 0 ORDER BY points DESC'
+            params = [guild_id]
+            
+            if limit:
+                query += " LIMIT ? OFFSET ?"
+                params.extend([limit, offset])
+            
+            async with db.execute(query, params) as cursor:
+                return await cursor.fetchall()
+    
+    async def get_leaderboard_count(self, guild_id: int) -> int:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT COUNT(*) FROM user_points WHERE guild_id = ? AND points > 0", (guild_id,)) as cursor:
+                result = await cursor.fetchone()
+                return result[0] if result else 0
+
+    # Enhanced user points methods
+    async def get_user_points(self, guild_id: int, user_id: int) -> int:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT points FROM user_points WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)) as cursor:
+                result = await cursor.fetchone()
+                return result[0] if result else 0
+    
+    async def add_user_points(self, guild_id: int, user_id: int, points: int, ticket_type: str = "helped"):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute('INSERT OR IGNORE INTO user_points (guild_id, user_id) VALUES (?, ?)', (guild_id, user_id))
+            
+            if ticket_type == "helped":
+                await db.execute('UPDATE user_points SET points = points + ?, tickets_helped = tickets_helped + 1 WHERE guild_id = ? AND user_id = ?', 
+                               (points, guild_id, user_id))
+            elif ticket_type == "created":
+                await db.execute('UPDATE user_points SET points = points + ?, tickets_created = tickets_created + 1 WHERE guild_id = ? AND user_id = ?', 
+                               (points, guild_id, user_id))
+            
+            await db.commit()
+    
+    async def set_user_points(self, guild_id: int, user_id: int, points: int):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute('INSERT OR REPLACE INTO user_points (guild_id, user_id, points) VALUES (?, ?, ?)', 
+                           (guild_id, user_id, points))
+            await db.commit()
+
+    async def get_all_user_points(self, guild_id: int) -> dict:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT user_id, points FROM user_points WHERE guild_id = ?", (guild_id,)) as cursor:
+                rows = await cursor.fetchall()
+                return {row[0]: row[1] for row in rows}
+    
+    async def clear_all_points(self, guild_id: int):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("DELETE FROM user_points WHERE guild_id = ?", (guild_id,))
+            await db.commit()
+
+# Initialize database
+db = DatabaseManager()
+
+# Data migrator for default configs
+class DataMigrator:
+    async def set_default_configuration(self, guild_id: int):
+        await db.update_server_config(guild_id, requestor_points=DEFAULT_REQUESTOR_POINTS)
+        await db.set_point_values(guild_id, DEFAULT_POINT_VALUES)
+        await db.set_helper_slots(guild_id, DEFAULT_HELPER_SLOTS)
+
+migrator = DataMigrator()
+
+@bot.event
+async def on_ready():
+    print(f'{bot.user} has connected to Discord!')
+    await db.initialize_database()
+    logger.info("Database initialized with all 9 new features!")
+
+async def get_server_config(guild_id: int):
+    """Get server configuration"""
+    config = await db.get_server_config(guild_id)
+    if not config:
+        # Initialize with default configuration using setup system
+        await migrator.set_default_configuration(guild_id)
+        config = await db.get_server_config(guild_id)
+    return config
+
+async def get_point_values(guild_id: int):
+    """Get point values for guild with fallback"""
+    point_values = await db.get_point_values(guild_id)
+    return point_values if point_values else DEFAULT_POINT_VALUES
+
+async def get_helper_slots(guild_id: int):
+    """Get helper slots for guild with fallback"""
+    helper_slots = await db.get_helper_slots(guild_id)
+    return helper_slots if helper_slots else DEFAULT_HELPER_SLOTS
+
+async def get_admin_roles(guild_id: int):
+    """Get admin roles for guild"""
+    return await db.get_admin_roles(guild_id)
+
+# Enhanced admin check
+async def check_admin_permissions(interaction):
+    """Check if user has admin permissions"""
+    if interaction.user.guild_permissions.administrator:
+        return True
+    
+    admin_roles = await get_admin_roles(interaction.guild.id)
+    user_role_ids = [role.id for role in interaction.user.roles]
+    return any(role_id in admin_roles for role_id in user_role_ids)
+
+# Button-based confirmation view for restart commands
+class ConfirmationView(View):
+    def __init__(self, user_id: int, action_type: str, timeout: int = 60):
+        super().__init__(timeout=timeout)
+        self.user_id = user_id
+        self.action_type = action_type
+        self.result = None
+        
+    async def interaction_check(self, interaction: Interaction) -> bool:
+        """Ensure only the command user can interact with buttons"""
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("❌ Only the command user can use these buttons.", ephemeral=True)
+            return False
+        return True
+    
+    @discord.ui.button(label="✅ Confirm", style=ButtonStyle.success)
+    async def confirm_button(self, interaction: Interaction, button: Button):
+        self.result = True
+        await interaction.response.edit_message(content="✅ **Confirmed!** Processing...", view=None)
+        self.stop()
+    
+    @discord.ui.button(label="❌ Cancel", style=ButtonStyle.danger)
+    async def cancel_button(self, interaction: Interaction, button: Button):
+        self.result = False
+        await interaction.response.edit_message(content="❌ **Cancelled.**", view=None)
+        self.stop()
+    
+    async def on_timeout(self):
+        """Handle timeout"""
+        self.result = False
+        for item in self.children:
+            item.disabled = True
+
+# FEATURE 3: Enhanced ticket close view with delete button
+class TicketHideView(View):
+    def __init__(self, ticket_id: int):
+        super().__init__(timeout=None)
+        self.ticket_id = ticket_id
+    
+    @discord.ui.button(label="🗑️ Delete Channel", style=ButtonStyle.danger)
+    async def delete_channel(self, interaction: Interaction, button: Button):
+        if not await check_admin_permissions(interaction):
+            await interaction.response.send_message("❌ Only staff can delete channels.", ephemeral=True)
+            return
+        
+        await interaction.response.send_message("🗑️ Deleting channel in 5 seconds...", ephemeral=True)
+        await asyncio.sleep(5)
+        if hasattr(interaction.channel, 'delete'):
+            await interaction.channel.delete(reason="Ticket deleted by staff")
+
+# FEATURE 6: Paginated leaderboard view
+class LeaderboardView(View):
+    def __init__(self, guild_id: int, page: int = 0, per_page: int = 10):
+        super().__init__(timeout=180)
+        self.guild_id = guild_id
+        self.page = page
+        self.per_page = per_page
+    
+    async def get_leaderboard_embed(self):
+        total_users = await db.get_leaderboard_count(self.guild_id)
+        total_pages = (total_users + self.per_page - 1) // self.per_page
+        
+        if total_pages == 0:
+            embed = Embed(title="🏆 Helper Leaderboard", description="No helpers found!", color=discord.Color.gold())
+            return embed, 0, 0
+        
+        self.page = max(0, min(self.page, total_pages - 1))
+        offset = self.page * self.per_page
+        leaderboard_data = await db.get_leaderboard(self.guild_id, self.per_page, offset)
+        
+        embed = Embed(
+            title="🏆 Helper Leaderboard",
+            description=f"Page {self.page + 1} of {total_pages}",
+            color=discord.Color.gold()
+        )
+        
+        leaderboard_text = ""
+        for i, (user_id, points, tickets_helped, tickets_created) in enumerate(leaderboard_data):
+            rank = offset + i + 1
+            user = bot.get_user(user_id)
+            user_name = user.display_name if user else f"User {user_id}"
+            medal = "🥇" if rank == 1 else "🥈" if rank == 2 else "🥉" if rank == 3 else f"{rank}."
+            leaderboard_text += f"{medal} **{user_name}** - {points} points ({tickets_helped} helped, {tickets_created} created)\n"
+        
+        embed.description = f"Page {self.page + 1} of {total_pages}\n\n{leaderboard_text}"
+        return embed, self.page + 1, total_pages
+    
+    @discord.ui.button(label="⬅️ Previous", style=ButtonStyle.secondary)
+    async def previous_page(self, interaction: Interaction, button: Button):
+        if self.page > 0:
+            self.page -= 1
+            embed, current_page, total_pages = await self.get_leaderboard_embed()
+            self.previous_page.disabled = (self.page == 0)
+            self.next_page.disabled = (self.page >= total_pages - 1)
+            await interaction.response.edit_message(embed=embed, view=self)
+        else:
+            await interaction.response.send_message("❌ Already at first page!", ephemeral=True)
+    
+    @discord.ui.button(label="➡️ Next", style=ButtonStyle.secondary)
+    async def next_page(self, interaction: Interaction, button: Button):
+        total_users = await db.get_leaderboard_count(self.guild_id)
+        total_pages = (total_users + self.per_page - 1) // self.per_page
+        
+        if self.page < total_pages - 1:
+            self.page += 1
+            embed, current_page, total_pages = await self.get_leaderboard_embed()
+            self.previous_page.disabled = (self.page == 0)
+            self.next_page.disabled = (self.page >= total_pages - 1)
+            await interaction.response.edit_message(embed=embed, view=self)
+        else:
+            await interaction.response.send_message("❌ Already at last page!", ephemeral=True)
+
+# Custom command modal for creating/editing custom commands
+class CustomCommandModal(Modal):
+    def __init__(self, command_name: str, existing_content: str = "", existing_image: str = ""):
+        super().__init__(title=f"Setup {command_name} Command")
+        self.command_name = command_name
+        
+        self.content_input = TextInput(
+            label="Command Content",
+            placeholder="Enter the text content for this command...",
+            default=existing_content,
+            style=discord.TextStyle.long,
+            max_length=2000,
+            required=True
+        )
+        self.add_item(self.content_input)
+        
+        if command_name == "proof":
+            self.image_input = TextInput(
+                label="Image URL (Optional)",
+                placeholder="Enter image URL for proof command...",
+                default=existing_image,
+                required=False
+            )
+            self.add_item(self.image_input)
+    
+    async def on_submit(self, interaction: Interaction):
+        content = self.content_input.value
+        image_url = getattr(self, 'image_input', None)
+        image_url = image_url.value if image_url else ""
+        
+        await db.set_custom_command(interaction.guild.id, self.command_name, content, image_url)
+        await interaction.response.send_message(
+            f"✅ Custom command `!{self.command_name}` has been configured!",
+            ephemeral=True
+        )
+
+class SetupModal(Modal, title="Basic Bot Setup"):
+    def __init__(self):
+        super().__init__()
+        
+    async def on_submit(self, interaction: Interaction):
+        await interaction.response.send_message(
+            "✅ Setup will continue with role and channel selection...",
+            ephemeral=True
+        )
+
+class RoleSearchModal(Modal):
+    def __init__(self, setup_type: str, guild):
+        self.setup_type = setup_type
+        self.guild = guild
+        
+        if setup_type == "admin":
+            title = "Set Admin Roles"
+            label = "Admin Roles (comma separated)"
+            placeholder = "Enter role names or IDs, separated by commas: Admin, 123456789, Moderator"
+        elif setup_type == "helper":
+            title = "Set Helper Role"
+            label = "Helper Role"
+            placeholder = "Enter role name or ID: Helper, 123456789"
+        elif setup_type == "viewer":
+            title = "Set Viewer Role"
+            label = "Viewer Role"
+            placeholder = "Enter role name or ID: Viewer, 123456789"
+        elif setup_type == "blocked":
+            title = "Set Blocked Role"
+            label = "Blocked Role"
+            placeholder = "Enter role name or ID: Blocked, 123456789"
+        elif setup_type == "reward":
+            title = "Set Reward Role"
+            label = "Reward Role"
+            placeholder = "Enter role name or ID: Reward, 123456789"
+        
+        super().__init__(title=title)
+        
+        self.role_input = TextInput(
+            label=label,
+            placeholder=placeholder,
+            max_length=500,
+            required=True
+        )
+        self.add_item(self.role_input)
+    
+    def find_role_by_name_or_id(self, search_term: str):
+        """Find role by name or ID"""
+        search_term = search_term.strip()
+        
+        # Try to find by ID first
+        if search_term.isdigit():
+            role = self.guild.get_role(int(search_term))
+            if role:
+                return role
+        
+        # Try to find by name (case insensitive)
+        for role in self.guild.roles:
+            if role.name.lower() == search_term.lower():
+                return role
+        
+        return None
+    
+    async def on_submit(self, interaction: Interaction):
+        try:
+            search_terms = [term.strip() for term in self.role_input.value.split(',')]
+            
+            if self.setup_type == "admin":
+                # Handle multiple admin roles
+                found_roles = []
+                missing_roles = []
+                
+                for term in search_terms:
+                    role = self.find_role_by_name_or_id(term)
+                    if role:
+                        found_roles.append(role)
+                    else:
+                        missing_roles.append(term)
+                
+                if found_roles:
+                    role_ids = [role.id for role in found_roles]
+                    await db.set_admin_roles(interaction.guild.id, role_ids)
+                    role_mentions = " ".join([role.mention for role in found_roles])
+                    
+                    response = f"✅ Admin roles set to: {role_mentions}"
+                    if missing_roles:
+                        response += f"\n⚠️ Could not find: {', '.join(missing_roles)}"
+                    
+                    await interaction.response.send_message(response, ephemeral=True)
+                else:
+                    await interaction.response.send_message("❌ No valid roles found.", ephemeral=True)
+            
+            else:
+                # Handle single role
+                role = self.find_role_by_name_or_id(search_terms[0])
+                if role:
+                    if self.setup_type == "helper":
+                        await db.update_server_config(interaction.guild.id, helper_role_id=role.id)
+                        await interaction.response.send_message(f"✅ Helper role set to {role.mention}", ephemeral=True)
+                    elif self.setup_type == "viewer":
+                        await db.update_server_config(interaction.guild.id, viewer_role_id=role.id)
+                        await interaction.response.send_message(f"✅ Ticket viewer role set to {role.mention}", ephemeral=True)
+                    elif self.setup_type == "blocked":
+                        await db.update_server_config(interaction.guild.id, blocked_role_id=role.id)
+                        await interaction.response.send_message(f"✅ Blocked role set to {role.mention} - users with this role cannot create tickets", ephemeral=True)
+                    elif self.setup_type == "reward":
+                        await db.update_server_config(interaction.guild.id, reward_role_id=role.id)
+                        await interaction.response.send_message(f"✅ Reward role set to {role.mention} - helpers will receive this role", ephemeral=True)
+                else:
+                    await interaction.response.send_message(f"❌ Could not find role: {search_terms[0]}", ephemeral=True)
+        
+        except Exception as e:
+            await interaction.response.send_message(f"❌ Error: {str(e)}", ephemeral=True)
+
+class ChannelSearchModal(Modal):
+    def __init__(self, setup_type: str, guild):
+        self.setup_type = setup_type
+        self.guild = guild
+        
+        if setup_type == "category":
+            title = "Set Ticket Category"
+            label = "Category"
+            placeholder = "Enter category name or ID: Tickets, 123456789"
+        elif setup_type == "transcript":
+            title = "Set Transcript Channel"
+            label = "Transcript Channel"
+            placeholder = "Enter channel name or ID: transcripts, 123456789"
+        elif setup_type == "guidelines":
+            title = "Set Guidelines Channel"
+            label = "Guidelines Channel"
+            placeholder = "Enter channel name or ID: rules, 123456789"
+        
+        super().__init__(title=title)
+        
+        self.channel_input = TextInput(
+            label=label,
+            placeholder=placeholder,
+            max_length=200,
+            required=True
+        )
+        self.add_item(self.channel_input)
+    
+    def find_channel_by_name_or_id(self, search_term: str):
+        """Find channel/category by name or ID"""
+        search_term = search_term.strip()
+        
+        # Try to find by ID first
+        if search_term.isdigit():
+            channel = self.guild.get_channel(int(search_term))
+            if channel:
+                return channel
+        
+        # Try to find by name (case insensitive)
+        if self.setup_type == "category":
+            # Search categories
+            for category in self.guild.categories:
+                if category.name.lower() == search_term.lower():
+                    return category
+        else:
+            # Search text channels
+            for channel in self.guild.text_channels:
+                if channel.name.lower() == search_term.lower():
+                    return channel
+        
+        return None
+    
+    async def on_submit(self, interaction: Interaction):
+        try:
+            search_term = self.channel_input.value.strip()
+            channel = self.find_channel_by_name_or_id(search_term)
+            
+            if channel:
+                if self.setup_type == "category":
+                    if isinstance(channel, discord.CategoryChannel):
+                        await db.update_server_config(interaction.guild.id, ticket_category_id=channel.id)
+                        await interaction.response.send_message(f"✅ Ticket category set to {channel.mention}", ephemeral=True)
+                    else:
+                        await interaction.response.send_message(f"❌ '{search_term}' is not a category. Please select a category.", ephemeral=True)
+                elif self.setup_type == "transcript":
+                    if isinstance(channel, discord.TextChannel):
+                        await db.update_server_config(interaction.guild.id, transcript_channel_id=channel.id)
+                        await interaction.response.send_message(f"✅ Transcript channel set to {channel.mention}", ephemeral=True)
+                    else:
+                        await interaction.response.send_message(f"❌ '{search_term}' is not a text channel. Please select a text channel.", ephemeral=True)
+                elif self.setup_type == "guidelines":
+                    if isinstance(channel, discord.TextChannel):
+                        await db.update_server_config(interaction.guild.id, guidelines_channel_id=channel.id)
+                        await interaction.response.send_message(f"✅ Guidelines channel set to {channel.mention}", ephemeral=True)
+                    else:
+                        await interaction.response.send_message(f"❌ '{search_term}' is not a text channel. Please select a text channel.", ephemeral=True)
+            else:
+                await interaction.response.send_message(f"❌ Could not find channel/category: {search_term}", ephemeral=True)
+        
+        except Exception as e:
+            await interaction.response.send_message(f"❌ Error: {str(e)}", ephemeral=True)
+
+# FEATURE 8: Requestor points setup modal
+class RequestorPointsModal(Modal):
+    def __init__(self, current_points: int = 1):
+        super().__init__(title="Set Requestor Points")
+        
+        self.points_input = TextInput(
+            label="Points for Ticket Requestors",
+            placeholder="Enter points requestors get when creating tickets (0 for none)",
+            default=str(current_points),
+            max_length=10,
+            required=True
+        )
+        self.add_item(self.points_input)
+    
+    async def on_submit(self, interaction: Interaction):
+        try:
+            points = int(self.points_input.value)
+            if points < 0:
+                await interaction.response.send_message("❌ Points cannot be negative!", ephemeral=True)
+                return
+            
+            await db.update_server_config(interaction.guild.id, requestor_points=points)
+            
+            if points == 0:
+                await interaction.response.send_message("✅ Requestor points disabled (0 points)", ephemeral=True)
+            else:
+                await interaction.response.send_message(f"✅ Requestors will now get {points} points when creating tickets!", ephemeral=True)
+        
+        except ValueError:
+            await interaction.response.send_message("❌ Please enter a valid number!", ephemeral=True)
+        except Exception as e:
+            await interaction.response.send_message(f"❌ Error: {str(e)}", ephemeral=True)
+
+# FEATURE 9: Staff speak as bot modal
+class SpeakAsBotModal(Modal):
+    def __init__(self, channel):
+        super().__init__(title="Speak as Bot")
+        self.channel = channel
+        
+        self.message_input = TextInput(
+            label="Message Content",
+            placeholder="Enter the message content...",
+            style=discord.TextStyle.long,
+            max_length=2000,
+            required=True
+        )
+        self.add_item(self.message_input)
+        
+        self.image_input = TextInput(
+            label="Image URL (Optional)",
+            placeholder="Enter image URL if you want to include an image...",
+            required=False
+        )
+        self.add_item(self.image_input)
+    
+    async def on_submit(self, interaction: Interaction):
+        try:
+            content = self.message_input.value
+            image_url = self.image_input.value.strip()
+            
+            if image_url:
+                embed = Embed(description=content)
+                embed.set_image(url=image_url)
+                await self.channel.send(embed=embed)
+            else:
+                await self.channel.send(content)
+            
+            await interaction.response.send_message(f"✅ Message sent to {self.channel.mention}!", ephemeral=True)
+        
+        except Exception as e:
+            await interaction.response.send_message(f"❌ Error sending message: {str(e)}", ephemeral=True)
+
+# FEATURE 9: Channel selection for speak as bot
+class ChannelSelectView(View):
+    def __init__(self, guild):
+        super().__init__(timeout=60)
+        self.guild = guild
+        
+        # Create select menu with channels
+        options = []
+        for channel in guild.text_channels[:25]:  # Discord limit is 25
+            options.append(discord.SelectOption(
+                label=f"#{channel.name}",
+                value=str(channel.id),
+                description=f"Category: {channel.category.name if channel.category else 'No category'}"
+            ))
+        
+        if options:
+            self.channel_select = Select(
+                placeholder="Choose a channel to send message to...",
+                options=options
+            )
+            self.channel_select.callback = self.channel_callback
+            self.add_item(self.channel_select)
+    
+    async def channel_callback(self, interaction: Interaction):
+        channel_id = int(self.channel_select.values[0])
+        channel = self.guild.get_channel(channel_id)
+        
+        if channel:
+            modal = SpeakAsBotModal(channel)
+            await interaction.response.send_modal(modal)
+        else:
+            await interaction.response.send_message("❌ Channel not found!", ephemeral=True)
+
+# FEATURE 8: Setup command for requestor points
+@bot.command(name="setup-requestor-points")
+async def setup_requestor_points(ctx):
+    """Setup how many points requestors get when creating tickets"""
+    admin_roles = await get_admin_roles(ctx.guild.id)
+    is_admin = any(r.id in admin_roles for r in ctx.author.roles) or ctx.author.guild_permissions.administrator
+    
+    if not is_admin:
+        await ctx.send("❌ You need admin permissions to use this command.")
+        return
+    
+    config = await get_server_config(ctx.guild.id)
+    current_points = config.get('requestor_points', DEFAULT_REQUESTOR_POINTS) if config else DEFAULT_REQUESTOR_POINTS
+    
+    embed = Embed(
+        title="💰 Requestor Points Setup",
+        description=f"Current setting: **{current_points} points**\n\nClick the button below to change how many points requestors get when creating tickets.",
+        color=discord.Color.blue()
+    )
+    
+    view = View(timeout=300)
+    button = Button(label="⚙️ Configure Points", style=ButtonStyle.primary)
+    
+    async def points_callback(interaction):
+        modal = RequestorPointsModal(current_points)
+        await interaction.response.send_modal(modal)
+    
+    button.callback = points_callback
+    view.add_item(button)
+    
+    await ctx.send(embed=embed, view=view)
+
+# FEATURE 9: Staff speak as bot command
+@bot.command(name="speak")
+async def speak_as_bot(ctx):
+    """Staff command to speak as the bot in any channel"""
+    admin_roles = await get_admin_roles(ctx.guild.id)
+    is_admin = any(r.id in admin_roles for r in ctx.author.roles) or ctx.author.guild_permissions.administrator
+    
+    if not is_admin:
+        await ctx.send("❌ Only staff can use this command!")
+        return
+    
+    view = ChannelSelectView(ctx.guild)
+    
+    embed = Embed(
+        title="🗣️ Speak as Bot",
+        description="Select a channel where you want the bot to send a message:",
+        color=discord.Color.blue()
+    )
+    
+    await ctx.send(embed=embed, view=view)
+
+@bot.command(name="setup")
+async def setup_bot(ctx):
+    """Interactive bot setup for server administrators"""
+    if not ctx.author.guild_permissions.administrator:
+        await ctx.send("❌ You need administrator permissions to run setup.")
+        return
+    
+    embed = Embed(
+        title="🔧 Bot Setup",
+        description="Choose what you want to configure:",
+        color=discord.Color.blue()
+    )
+    
+    view = SetupView(ctx.guild)
+    await ctx.send(embed=embed, view=view)
+
+class SetupView(View):
+    def __init__(self, guild):
+        super().__init__(timeout=300)
+        self.guild = guild
+    
+    @discord.ui.button(label="Helper Role", style=ButtonStyle.primary, emoji="👥", row=0)
+    async def setup_helper_role(self, interaction: Interaction, button: Button):
+        modal = RoleSearchModal("helper", self.guild)
+        await interaction.response.send_modal(modal)
+    
+    @discord.ui.button(label="Viewer Role", style=ButtonStyle.primary, emoji="👁️", row=0)
+    async def setup_viewer_role(self, interaction: Interaction, button: Button):
+        modal = RoleSearchModal("viewer", self.guild)
+        await interaction.response.send_modal(modal)
+    
+    @discord.ui.button(label="Blocked Role", style=ButtonStyle.danger, emoji="🚫", row=0)
+    async def setup_blocked_role(self, interaction: Interaction, button: Button):
+        modal = RoleSearchModal("blocked", self.guild)
+        await interaction.response.send_modal(modal)
+    
+    @discord.ui.button(label="Reward Role", style=ButtonStyle.success, emoji="🎁", row=0)
+    async def setup_reward_role(self, interaction: Interaction, button: Button):
+        modal = RoleSearchModal("reward", self.guild)
+        await interaction.response.send_modal(modal)
+
+    @discord.ui.button(label="Admin Roles", style=ButtonStyle.danger, emoji="🛡️", row=1)
+    async def setup_admin_roles(self, interaction: Interaction, button: Button):
+        modal = RoleSearchModal("admin", self.guild)
+        await interaction.response.send_modal(modal)
+    
+    @discord.ui.button(label="Ticket Category", style=ButtonStyle.secondary, emoji="📁", row=1)
+    async def setup_ticket_category(self, interaction: Interaction, button: Button):
+        modal = ChannelSearchModal("category", self.guild)
+        await interaction.response.send_modal(modal)
+    
+    @discord.ui.button(label="Transcript Channel", style=ButtonStyle.secondary, emoji="📄", row=1)
+    async def setup_transcript_channel(self, interaction: Interaction, button: Button):
+        modal = ChannelSearchModal("transcript", self.guild)
+        await interaction.response.send_modal(modal)
+    
+    @discord.ui.button(label="Guidelines Channel", style=ButtonStyle.secondary, emoji="📋", row=1)
+    async def setup_guidelines_channel(self, interaction: Interaction, button: Button):
+        modal = ChannelSearchModal("guidelines", self.guild)
+        await interaction.response.send_modal(modal)
+
+    @discord.ui.button(label="Custom Commands", style=ButtonStyle.primary, emoji="⚙️", row=2)
+    async def setup_custom_commands(self, interaction: Interaction, button: Button):
+        embed = Embed(
+            title="🛠️ Custom Commands Setup",
+            description="Choose which custom command to configure:",
+            color=discord.Color.blue()
+        )
+        
+        view = CustomCommandView(self.guild)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    
+    @discord.ui.button(label="Show Config", style=ButtonStyle.success, emoji="📋", row=2)
+    async def show_config(self, interaction: Interaction, button: Button):
+        config = await db.get_server_config(self.guild.id)
+        admin_roles = await db.get_admin_roles(self.guild.id)
+        
+        embed = Embed(title="🔧 Current Configuration", color=discord.Color.green())
+        
+        if config:
+            helper_role = self.guild.get_role(config.get('helper_role_id')) if config.get('helper_role_id') else None
+            viewer_role = self.guild.get_role(config.get('viewer_role_id')) if config.get('viewer_role_id') else None
+            blocked_role = self.guild.get_role(config.get('blocked_role_id')) if config.get('blocked_role_id') else None
+            reward_role = self.guild.get_role(config.get('reward_role_id')) if config.get('reward_role_id') else None
+            ticket_category = self.guild.get_channel(config.get('ticket_category_id')) if config.get('ticket_category_id') else None
+            transcript_channel = self.guild.get_channel(config.get('transcript_channel_id')) if config.get('transcript_channel_id') else None
+            guidelines_channel = self.guild.get_channel(config.get('guidelines_channel_id')) if config.get('guidelines_channel_id') else None
+            
+            embed.add_field(
+                name="Helper Role", 
+                value=helper_role.mention if helper_role else "❌ Not set", 
+                inline=True
+            )
+            embed.add_field(
+                name="Viewer Role", 
+                value=viewer_role.mention if viewer_role else "❌ Not set", 
+                inline=True
+            )
+            embed.add_field(
+                name="Blocked Role", 
+                value=blocked_role.mention if blocked_role else "❌ Not set", 
+                inline=True
+            )
+            embed.add_field(
+                name="Reward Role", 
+                value=reward_role.mention if reward_role else "❌ Not set", 
+                inline=True
+            )
+            embed.add_field(
+                name="Ticket Category", 
+                value=ticket_category.mention if ticket_category else "❌ Not set", 
+                inline=True
+            )
+            embed.add_field(
+                name="Transcript Channel", 
+                value=transcript_channel.mention if transcript_channel else "❌ Not set", 
+                inline=True
+            )
+            embed.add_field(
+                name="Guidelines Channel", 
+                value=guidelines_channel.mention if guidelines_channel else "❌ Not set", 
+                inline=True
+            )
+            
+            # FEATURE 8: Show requestor points
+            requestor_points = config.get('requestor_points', DEFAULT_REQUESTOR_POINTS)
+            embed.add_field(
+                name="Requestor Points", 
+                value=f"{requestor_points} points", 
+                inline=True
+            )
+            
+            if admin_roles:
+                admin_mentions = " ".join([f"<@&{role_id}>" for role_id in admin_roles])
+                embed.add_field(name="Admin Roles", value=admin_mentions, inline=False)
+            else:
+                embed.add_field(name="Admin Roles", value="❌ Not set", inline=False)
+        else:
+            embed.description = "❌ No configuration found. Please use the setup buttons above."
+        
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+class CustomCommandView(View):
+    def __init__(self, guild):
+        super().__init__(timeout=300)
+        self.guild = guild
+    
+    @discord.ui.button(label="!rrules", style=ButtonStyle.primary, emoji="📜")
+    async def setup_rrules(self, interaction: Interaction, button: Button):
+        existing = await db.get_custom_command(self.guild.id, "rrules")
+        content = existing.get('content', '') if existing else ''
+        modal = CustomCommandModal("rrules", content)
+        await interaction.response.send_modal(modal)
+    
+    @discord.ui.button(label="!hrules", style=ButtonStyle.primary, emoji="📋")
+    async def setup_hrules(self, interaction: Interaction, button: Button):
+        existing = await db.get_custom_command(self.guild.id, "hrules")
+        content = existing.get('content', '') if existing else ''
+        modal = CustomCommandModal("hrules", content)
+        await interaction.response.send_modal(modal)
+    
+    @discord.ui.button(label="!proof", style=ButtonStyle.primary, emoji="📸")
+    async def setup_proof(self, interaction: Interaction, button: Button):
+        existing = await db.get_custom_command(self.guild.id, "proof")
+        content = existing.get('content', '') if existing else ''
+        image = existing.get('image_url', '') if existing else ''
+        modal = CustomCommandModal("proof", content, image)
+        await interaction.response.send_modal(modal)
+
+# Custom commands handlers
+@bot.command(name="rrules")
+async def rrules_command(ctx):
+    """Display custom rules for runners"""
+    command_data = await db.get_custom_command(ctx.guild.id, "rrules")
+    if not command_data:
+        await ctx.send("❌ Runner rules have not been configured. Use `!setup` to configure custom commands.")
+        return
+    
+    embed = Embed(
+        title="📜 Runner Rules",
+        description=command_data['content'],
+        color=discord.Color.blue()
+    )
+    await ctx.send(embed=embed)
+
+@bot.command(name="hrules")
+async def hrules_command(ctx):
+    """Display custom rules for helpers"""
+    command_data = await db.get_custom_command(ctx.guild.id, "hrules")
+    if not command_data:
+        await ctx.send("❌ Helper rules have not been configured. Use `!setup` to configure custom commands.")
+        return
+    
+    embed = Embed(
+        title="📋 Helper Rules",
+        description=command_data['content'],
+        color=discord.Color.green()
+    )
+    await ctx.send(embed=embed)
+
+@bot.command(name="proof")
+async def proof_command(ctx):
+    """Display proof requirements"""
+    command_data = await db.get_custom_command(ctx.guild.id, "proof")
+    if not command_data:
+        await ctx.send("❌ Proof requirements have not been configured. Use `!setup` to configure custom commands.")
+        return
+    
+    embed = Embed(
+        title="📸 Proof Requirements",
+        description=command_data['content'],
+        color=discord.Color.orange()
+    )
+    
+    if command_data.get('image_url'):
+        embed.set_image(url=command_data['image_url'])
+    
+    await ctx.send(embed=embed)
+
+# ENHANCED TICKET SYSTEM WITH ALL 9 FEATURES
+
+class TicketModal(Modal):
+    def __init__(self, category: str, guild_id: int):
+        super().__init__(title=f"Create {category} Ticket")
+        self.category = category
+        self.guild_id = guild_id
+        
+        self.ign_input = TextInput(
+            label="In-Game Name (IGN)",
+            placeholder="Enter your Minecraft username",
+            required=True,
+            max_length=16
+        )
+        self.add_item(self.ign_input)
+        
+        self.description_input = TextInput(
+            label="Description",
+            placeholder="Describe what help you need...",
+            style=discord.TextStyle.long,
+            required=True,
+            max_length=1000
+        )
+        self.add_item(self.description_input)
+
+    async def on_submit(self, interaction: Interaction):
+        try:
+            config = await get_server_config(self.guild_id)
+            
+            # Check if user is blocked
+            if config and config.get('blocked_role_id'):
+                blocked_role_id = config['blocked_role_id']
+                if any(role.id == blocked_role_id for role in interaction.user.roles):
+                    await interaction.response.send_message("❌ You are blocked from creating tickets!", ephemeral=True)
+                    return
+            
+            if not config or not config.get('ticket_category_id'):
+                await interaction.response.send_message("❌ Ticket system is not configured!", ephemeral=True)
+                return
+            
+            category = interaction.guild.get_channel(config['ticket_category_id'])
+            if not category:
+                await interaction.response.send_message("❌ Ticket category not found!", ephemeral=True)
+                return
+            
+            # FEATURE 1: Get smart ticket number
+            ticket_number = await db.get_next_ticket_number(self.guild_id)
+            
+            # Create channel with format: category-number
+            channel_name = f"{self.category.lower().replace(' ', '-')}-{ticket_number}"
+            
+            overwrites = {
+                interaction.guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                interaction.user: discord.PermissionOverwrite(
+                    view_channel=True, 
+                    send_messages=True, 
+                    read_message_history=True,
+                    add_reactions=True
+                ),
+            }
+            
+            # FEATURE 7: Enhanced helper permissions
+            if config.get('helper_role_id'):
+                helper_role = interaction.guild.get_role(config['helper_role_id'])
+                if helper_role:
+                    overwrites[helper_role] = discord.PermissionOverwrite(
+                        view_channel=True,
+                        send_messages=True,
+                        read_message_history=True,
+                        add_reactions=True,
+                        embed_links=True,
+                        attach_files=True,
+                        use_external_emojis=True,
+                        use_external_stickers=True
+                    )
+            
+            if config.get('viewer_role_id'):
+                viewer_role = interaction.guild.get_role(config['viewer_role_id'])
+                if viewer_role:
+                    overwrites[viewer_role] = discord.PermissionOverwrite(
+                        view_channel=True,
+                        read_message_history=True,
+                        send_messages=False
+                    )
+            
+            channel = await category.create_text_channel(
+                name=channel_name,
+                overwrites=overwrites,
+                topic=f"Ticket by {interaction.user} | {self.category}"
+            )
+            
+            # FEATURE 8: Give requestor points
+            requestor_points = config.get('requestor_points', DEFAULT_REQUESTOR_POINTS)
+            if requestor_points > 0:
+                await db.add_user_points(self.guild_id, interaction.user.id, requestor_points, "created")
+            
+            helper_slots = await get_helper_slots(self.guild_id)
+            slots = helper_slots.get(self.category, DEFAULT_SLOTS)
+            
+            # Create enhanced ticket view
+            ticket_view = TicketView(
+                owner=interaction.user,
+                category=self.category,
+                guild_id=self.guild_id,
+                slots=slots,
+                channel_id=channel.id,
+                ticket_number=ticket_number
+            )
+            
+            embed = Embed(
+                title=f"🎮 {self.category}",
+                color=discord.Color.blue(),
+                timestamp=datetime.datetime.now()
+            )
+            embed.add_field(name="👤 Requester", value=interaction.user.mention, inline=True)
+            embed.add_field(name="🎮 IGN", value=self.ign_input.value, inline=True)
+            embed.add_field(name="🎯 Ticket #", value=f"#{ticket_number}", inline=True)
+            embed.add_field(name="📝 Description", value=self.description_input.value, inline=False)
+            
+            helper_list = []
+            for i in range(slots):
+                helper_list.append(f"{i+1}. [Empty]")
+            
+            embed.add_field(name="👥 Helpers", value="\n".join(helper_list), inline=False)
+            
+            points = await get_point_values(self.guild_id)
+            embed.add_field(name="💎 Reward", value=f"{points.get(self.category, 0)} points", inline=True)
+            embed.add_field(name="📊 Status", value="🟢 Open", inline=True)
+            
+            await channel.send(f"👋 {interaction.user.mention} Welcome to your ticket!", embed=embed, view=ticket_view)
+            await interaction.response.send_message(f"✅ Ticket created! {channel.mention}", ephemeral=True)
+
+        except Exception as e:
+            logger.error(f"Error creating ticket: {e}")
+            await interaction.response.send_message(f"❌ Error creating ticket: {str(e)}", ephemeral=True)
+
+class TicketView(View):
+    def __init__(self, owner, category, guild_id, slots, channel_id, ticket_number):
+        super().__init__(timeout=None)
+        self.owner = owner
+        self.category = category
+        self.guild_id = guild_id
+        self.slots = slots
+        self.helpers = []
+        self.channel_id = channel_id
+        self.ticket_number = ticket_number
+        
+        self.add_item(JoinButton(self))
+        self.add_item(RemoveButton(self))
+        self.add_item(CloseButton(self))
+
+class JoinButton(Button):
+    def __init__(self, ticket_view):
+        super().__init__(label="Join as Helper", style=ButtonStyle.success, emoji="📋")
+        self.ticket_view = ticket_view
+
+    async def callback(self, interaction: Interaction):
+        try:
+            # FEATURE 4: Prevent requestor from joining as helper
+            if interaction.user == self.ticket_view.owner:
+                await interaction.response.send_message(
+                    "❌ Ticket requestors cannot join as helpers!",
+                    ephemeral=True
+                )
+                return
+            
+            config = await get_server_config(self.ticket_view.guild_id)
+            
+            # Check if user has helper role
+            if config and config.get('helper_role_id'):
+                helper_role_id = config['helper_role_id']
+                if not any(role.id == helper_role_id for role in interaction.user.roles):
+                    await interaction.response.send_message(
+                        "❌ You need the helper role to join tickets!",
+                        ephemeral=True
+                    )
+                    return
+            
+            if interaction.user in self.ticket_view.helpers:
+                await interaction.response.send_message(
+                    "⚠️ You're already helping with this ticket!",
+                    ephemeral=True
+                )
+                return
+            
+            if len(self.ticket_view.helpers) >= self.ticket_view.slots:
+                await interaction.response.send_message(
+                    f"❌ This ticket is full ({self.ticket_view.slots}/{self.ticket_view.slots} helpers)",
+                    ephemeral=True
+                )
+                return
+            
+            self.ticket_view.helpers.append(interaction.user)
+            
+            # Give helper permissions to the channel
+            try:
+                await interaction.channel.set_permissions(
+                    interaction.user, 
+                    view_channel=True, 
+                    send_messages=True, 
+                    read_message_history=True,
+                    add_reactions=True,
+                    embed_links=True,
+                    attach_files=True,
+                    use_external_emojis=True
+                )
+            except discord.Forbidden:
+                pass  # Continue even if permissions fail
+            
+            # Update the embed
+            embed = interaction.message.embeds[0] if interaction.message.embeds else None
+            if embed:
+                helper_list = []
+                for i in range(self.ticket_view.slots):
+                    if i < len(self.ticket_view.helpers):
+                        helper = self.ticket_view.helpers[i]
+                        helper_list.append(f"{i+1}. {helper.mention}")
+                    else:
+                        helper_list.append(f"{i+1}. [Empty]")
+                
+                # Find and update the helpers field
+                for i, field in enumerate(embed.fields):
+                    if field.name == "👥 Helpers":
+                        embed.set_field_at(i, name="👥 Helpers", value="\n".join(helper_list), inline=False)
+                        break
+            
+            await interaction.response.send_message(
+                f"✅ {interaction.user.mention} has joined as a helper!",
+                ephemeral=False
+            )
+            await interaction.edit_original_response(embed=embed, view=self.ticket_view)
+
+        except Exception as e:
+            logger.error(f"Error joining ticket: {e}")
+            await interaction.response.send_message(
+                f"❌ Error joining ticket: {str(e)}",
+                ephemeral=True
+            )
+
+class RemoveButton(Button):
+    def __init__(self, ticket_view):
+        super().__init__(label="Leave Ticket", style=ButtonStyle.secondary, emoji="🚪")
+        self.ticket_view = ticket_view
+
+    async def callback(self, interaction: Interaction):
+        try:
+            if interaction.user not in self.ticket_view.helpers:
+                await interaction.response.send_message(
+                    "❌ You're not helping with this ticket!",
+                    ephemeral=True
+                )
+                return
+            
+            self.ticket_view.helpers.remove(interaction.user)
+            removed_helper = interaction.user
+            
+            # Remove helper permissions from the channel
+            try:
+                await interaction.channel.set_permissions(interaction.user, overwrite=None)
+            except discord.Forbidden:
+                pass  # Continue even if permissions fail
+            
+            # Update the embed
+            embed = interaction.message.embeds[0] if interaction.message.embeds else None
+            if embed:
+                helper_list = []
+                for i in range(self.ticket_view.slots):
+                    if i < len(self.ticket_view.helpers):
+                        helper = self.ticket_view.helpers[i]
+                        helper_list.append(f"{i+1}. {helper.mention}")
+                    else:
+                        helper_list.append(f"{i+1}. [Empty]")
+                
+                # Find and update the helpers field
+                for i, field in enumerate(embed.fields):
+                    if field.name == "👥 Helpers":
+                        embed.set_field_at(i, name="👥 Helpers", value="\n".join(helper_list), inline=False)
+                        break
+            
+            await interaction.response.send_message(
+                f"✅ {removed_helper.mention} has been removed from the ticket.",
+                ephemeral=True
+            )
+
+        except Exception as e:
+            logger.error(f"Error removing helper: {e}")
+            await interaction.response.send_message(
+                f"❌ Error removing helper: {str(e)}",
+                ephemeral=True
+            )
+
+class CloseButton(Button):
+    def __init__(self, ticket_view):
+        super().__init__(label="Close Ticket", style=ButtonStyle.danger, emoji="🔒")
+        self.ticket_view = ticket_view
+
+    async def callback(self, interaction: Interaction):
+        try:
+            # Check if user is the owner or admin
+            is_admin = await check_admin_permissions(interaction)
+            
+            if interaction.user != self.ticket_view.owner and not is_admin:
+                await interaction.response.send_message(
+                    "❌ Only the ticket creator or admins can close this ticket!",
+                    ephemeral=True
+                )
+                return
+
+            # FEATURE 2: Award points and reward role to helpers
+            if self.ticket_view.helpers:
+                point_values = await get_point_values(self.ticket_view.guild_id)
+                points = point_values.get(self.ticket_view.category, 0)
+                
+                config = await get_server_config(self.ticket_view.guild_id)
+                reward_role_id = config.get('reward_role_id') if config else None
+                reward_role = interaction.guild.get_role(reward_role_id) if reward_role_id else None
+                
+                for helper in self.ticket_view.helpers:
+                    await db.add_user_points(self.ticket_view.guild_id, helper.id, points, "helped")
+                    
+                    # FEATURE 2: Give reward role
+                    if reward_role and reward_role not in helper.roles:
+                        try:
+                            await helper.add_roles(reward_role, reason="Ticket helper reward")
+                        except discord.errors.Forbidden:
+                            logger.warning(f"Could not add reward role to {helper}")
+                
+                helper_mentions = ", ".join([helper.mention for helper in self.ticket_view.helpers])
+                points_msg = f"\n\n🏆 **Points awarded:** {points} points each to {helper_mentions}"
+                if reward_role:
+                    points_msg += f"\n🎁 **Reward role given:** {reward_role.mention}"
+            else:
+                points_msg = "\n\n⚠️ No helpers joined this ticket - no points awarded."
+
+            # FEATURE 5: Enhanced transcript with reward info
+            config = await get_server_config(self.ticket_view.guild_id)
+            transcript_channel_id = config.get('transcript_channel_id') if config else None
+            
+            if transcript_channel_id:
+                transcript_channel = interaction.guild.get_channel(transcript_channel_id)
+                if transcript_channel:
+                    # Create enhanced transcript embed
+                    transcript_embed = Embed(
+                        title=f"📄 Ticket Transcript: {self.ticket_view.category}-{self.ticket_view.ticket_number}",
+                        color=discord.Color.green() if self.ticket_view.helpers else discord.Color.orange(),
+                        timestamp=datetime.datetime.now()
+                    )
+                    
+                    transcript_embed.add_field(name="👤 Requestor", value=self.ticket_view.owner.mention, inline=True)
+                    transcript_embed.add_field(name="🔒 Closed By", value=interaction.user.mention, inline=True)
+                    transcript_embed.add_field(name="📅 Created", value=f"<t:{int(datetime.datetime.now().timestamp())}:R>", inline=True)
+                    
+                    if self.ticket_view.helpers:
+                        helper_mentions = ", ".join([helper.mention for helper in self.ticket_view.helpers])
+                        transcript_embed.add_field(name="🛠️ Helpers", value=helper_mentions, inline=False)
+                        transcript_embed.add_field(name="🏆 Rewarded", value="✅ Yes", inline=True)
+                    else:
+                        transcript_embed.add_field(name="🛠️ Helpers", value="No helpers joined", inline=False)
+                        transcript_embed.add_field(name="🏆 Rewarded", value="❌ No", inline=True)
+                    
+                    transcript_embed.add_field(name="📊 Helper Count", value=str(len(self.ticket_view.helpers)), inline=True)
+                    transcript_embed.add_field(name="📈 Status", value="Closed", inline=True)
+                    
+                    await transcript_channel.send(embed=transcript_embed)
+
+            # FEATURE 3: Hide ticket instead of deleting immediately
+            await interaction.channel.set_permissions(interaction.guild.default_role, view_channel=False)
+            
+            # Keep it visible for staff
+            admin_roles = await get_admin_roles(interaction.guild.id)
+            for role_id in admin_roles:
+                role = interaction.guild.get_role(role_id)
+                if role:
+                    await interaction.channel.set_permissions(role, view_channel=True)
+
+            # Show delete button
+            delete_view = TicketHideView(self.ticket_view.ticket_number)
+            
+            await interaction.response.send_message(
+                f"🔒 **Ticket Closed**\n\nThis ticket has been closed by {interaction.user.mention}.{points_msg}\n\n"
+                f"📋 **Summary:** {len(self.ticket_view.helpers)} helper(s) rewarded\n"
+                f"🏆 **Reward Status:** {'✅ Rewarded' if self.ticket_view.helpers else '❌ Not rewarded (no helpers)'}\n\n"
+                f"This channel is now hidden from regular users. Use the button below to permanently delete it.",
+                view=delete_view
+            )
+
+        except Exception as e:
+            logger.error(f"Error closing ticket: {e}")
+            try:
+                await interaction.response.send_message(
+                    f"❌ Error closing ticket: {str(e)}",
+                    ephemeral=True
+                )
+            except:
+                pass
+
+# Your original commands with enhancements
+
+@bot.command(name="points")
+async def check_points(ctx, user: discord.Member = None):
+    """Check points for yourself or another user"""
+    target_user = user or ctx.author
+    points = await db.get_user_points(ctx.guild.id, target_user.id)
+    
+    embed = Embed(
+        title="🏆 Points",
+        color=discord.Color.gold()
+    )
+    embed.add_field(
+        name=f"{target_user.display_name}'s Points",
+        value=f"**{points}** points",
+        inline=False
+    )
+    embed.set_thumbnail(url=target_user.avatar.url if target_user.avatar else target_user.default_avatar.url)
+    
+    await ctx.send(embed=embed)
+
+# FEATURE 6: Enhanced leaderboard with pagination
+@bot.command(name="leaderboard", aliases=["lb"])
+async def leaderboard(ctx):
+    """Show points leaderboard for the server with pagination"""
+    view = LeaderboardView(ctx.guild.id)
+    embed, current_page, total_pages = await view.get_leaderboard_embed()
+    
+    # Set button states
+    view.previous_page.disabled = (view.page == 0)
+    view.next_page.disabled = (view.page >= total_pages - 1) if total_pages > 0 else True
+    
+    await ctx.send(embed=embed, view=view)
+
+@bot.command(name="setrule")
+async def set_custom_rule(ctx, rule_type: str, *, content: str):
+    """Set custom rule content (Admin only)"""
+    admin_roles = await get_admin_roles(ctx.guild.id)
+    is_admin = any(r.id in admin_roles for r in ctx.author.roles)
+    
+    if not is_admin:
+        await ctx.send("❌ You don't have permission to use this command.")
+        return
+    
+    valid_rule_types = ["helper_rules", "requester_rules", "proof_requirements"]
+    if rule_type not in valid_rule_types:
+        await ctx.send(f"❌ Invalid rule type. Valid types: {', '.join(valid_rule_types)}")
+        return
+    
+    await db.set_custom_rule(ctx.guild.id, rule_type, content)
+    await ctx.send(f"✅ Custom {rule_type} has been updated.")
+
+# Load legacy JSON points for backward compatibility
+def load_legacy_points():
+    if not os.path.exists("points.json"):
+        return {}
+    try:
+        with open("points.json", "r") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, FileNotFoundError):
+        return {}
+
+def save_legacy_points(data):
+    try:
+        with open("points.json", "w") as f:
+            json.dump(data, f, indent=4)
+    except Exception as e:
+        print(f"Error saving points: {e}")
+
+legacy_points = load_legacy_points()
+
+# Command lock decorator for original commands
+command_locks = {}
+
+def command_lock(name):
+    def decorator(func):
+        @functools.wraps(func)
+        async def wrapper(ctx, *args, **kwargs):
+            lock = command_locks.setdefault(name, False)
+            if lock:
+                return
+            command_locks[name] = True
+            try:
+                await func(ctx, *args, **kwargs)
+            finally:
+                command_locks[name] = False
+        return wrapper
+    return decorator
+
+@bot.command(name='create')
+@command_lock('create')
+async def create_panel(ctx):
+    """Create the ticket selection panel - Admin only"""
+    admin_roles = await get_admin_roles(ctx.guild.id)
+    is_admin = any(r.id in admin_roles for r in ctx.author.roles)
+    
+    if not is_admin:
+        await ctx.send("❌ You don't have permission to use this command.")
+        return
+
+    point_values = await get_point_values(ctx.guild.id)
+    helper_slots = await get_helper_slots(ctx.guild.id)
+    
+    options = [
+        discord.SelectOption(
+            label=cat,
+            value=cat,
+            description=f"{point_values[cat]} points • {helper_slots.get(cat, DEFAULT_SLOTS)} helper slots"
+        ) for cat in point_values.keys()
+    ]
+
+    class TicketSelect(Select):
+        def __init__(self):
+            super().__init__(
+                placeholder="Select a service to create a ticket...",
+                min_values=1,
+                max_values=1,
+                options=options
+            )
+        async def callback(self, interaction: Interaction):
+            category = self.values[0]
+            await interaction.response.send_modal(TicketModal(category, interaction.guild.id))
+
+    embed = Embed(
+        title="🎮 In-game Assistance",
+        description=(
+            "Select a service below to create a help ticket. Our helpers will assist you!\n\n"
+            "📜 **Guidelines & Rules:** Use !hrules, !rrules, and !proof commands"
+        ),
+        color=discord.Color.blue()
+    )
+    embed.add_field(
+        name="📋 Available Services",
+        value="\n".join([f"- **{cat}** — {pts} points" for cat, pts in point_values.items()]),
+        inline=False
+    )
+    embed.add_field(
+        name="ℹ️ How it works",
+        value="1. Select a service\n2. Fill out the form\n3. Wait for helpers to join\n4. Get help in your private ticket!",
+        inline=False
+    )
+    view = View(timeout=None)
+    view.add_item(TicketSelect())
+    await ctx.send(embed=embed, view=view)
+
+@bot.command(name='delete')
+@command_lock('delete')
+async def delete_panel(ctx, message_id: int = None):
+    """Delete a bot message panel - Admin only"""
+    admin_roles = await get_admin_roles(ctx.guild.id)
+    is_admin = any(r.id in admin_roles for r in ctx.author.roles)
+    
+    if not is_admin:
+        await ctx.send("❌ You don't have permission to use this command.")
+        return
+    if message_id is None:
+        await ctx.send("❌ Please provide a message ID. Usage: `!delete <message_id>`")
+        return
+    try:
+        message = await ctx.channel.fetch_message(message_id)
+        if message.author != bot.user:
+            await ctx.send("❌ I can only delete my own messages.")
+            return
+        await message.delete()
+        await ctx.send(f"✅ Panel with message ID `{message_id}` has been deleted.")
+    except discord.NotFound:
+        await ctx.send("❌ Message not found. Make sure the message ID is correct and in this channel.")
+    except discord.Forbidden:
+        await ctx.send("❌ I don't have permission to delete that message.")
+    except Exception as e:
+        await ctx.send(f"❌ Error deleting panel: {str(e)}")
+
+@bot.command(name='mypoints')
+@command_lock('mypoints')
+async def check_my_points(ctx):
+    """Check your own points"""
+    user_points = await db.get_user_points(ctx.guild.id, ctx.author.id)
+    # Also check legacy points for backward compatibility
+    legacy_user_points = legacy_points.get(str(ctx.author.id), 0)
+    total_points = user_points + legacy_user_points
+    
+    embed = Embed(
+        title="📊 Your Helper Points",
+        description=f"You have **{total_points}** points",
+        color=discord.Color.blue()
+    )
+    await ctx.send(embed=embed)
+
+def is_admin_legacy(user, guild_id):
+    """Check if user is admin using both new and legacy systems"""
+    return any(r.name.lower() in ['admin', 'administrator', 'owner'] for r in user.roles)
+
+@bot.command(name='add')
+@command_lock('add')
+async def add_points(ctx, member: discord.Member, amount: int):
+    """Add points to a user - Admin only"""
+    admin_roles = await get_admin_roles(ctx.guild.id)
+    is_admin = any(r.id in admin_roles for r in ctx.author.roles) or is_admin_legacy(ctx.author, ctx.guild.id)
+    
+    if not is_admin:
+        await ctx.send("❌ You don't have permission to use this command.")
+        return
+    if amount <= 0:
+        await ctx.send("❌ Amount must be positive.")
+        return
+    
+    # Add to both systems for compatibility
+    await db.add_user_points(ctx.guild.id, member.id, amount)
+    user_id = str(member.id)
+    legacy_points[user_id] = legacy_points.get(user_id, 0) + amount
+    save_legacy_points(legacy_points)
+    
+    total_points = await db.get_user_points(ctx.guild.id, member.id) + legacy_points.get(user_id, 0)
+    
+    embed = Embed(
+        title="✅ Points Added",
+        description=f"Added **{amount}** points to {member.mention}",
+        color=discord.Color.green()
+    )
+    embed.add_field(name="New Total", value=f"{total_points} points", inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name='remove')
+@command_lock('remove')
+async def remove_points(ctx, member: discord.Member, amount: int):
+    """Remove points from a user - Admin only"""
+    admin_roles = await get_admin_roles(ctx.guild.id)
+    is_admin = any(r.id in admin_roles for r in ctx.author.roles) or is_admin_legacy(ctx.author, ctx.guild.id)
+    
+    if not is_admin:
+        await ctx.send("❌ You don't have permission to use this command.")
+        return
+    if amount <= 0:
+        await ctx.send("❌ Amount must be positive.")
+        return
+    
+    # Remove from database (with minimum 0)
+    current_db_points = await db.get_user_points(ctx.guild.id, member.id)
+    new_db_points = max(0, current_db_points - amount)
+    await db.set_user_points(ctx.guild.id, member.id, new_db_points)
+    
+    # Also handle legacy points
+    user_id = str(member.id)
+    current_legacy = legacy_points.get(user_id, 0)
+    remaining_to_remove = amount - (current_db_points - new_db_points)
+    if remaining_to_remove > 0:
+        new_legacy = max(0, current_legacy - remaining_to_remove)
+        legacy_points[user_id] = new_legacy
+        save_legacy_points(legacy_points)
+    
+    total_points = new_db_points + legacy_points.get(user_id, 0)
+    
+    embed = Embed(
+        title="✅ Points Removed",
+        description=f"Removed **{amount}** points from {member.mention}",
+        color=discord.Color.orange()
+    )
+    embed.add_field(name="New Total", value=f"{total_points} points", inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name='setpoints')
+@command_lock('setpoints')
+async def set_points(ctx, member: discord.Member, amount: int):
+    """Set a user's points to a specific amount - Admin only"""
+    admin_roles = await get_admin_roles(ctx.guild.id)
+    is_admin = any(r.id in admin_roles for r in ctx.author.roles) or is_admin_legacy(ctx.author, ctx.guild.id)
+    
+    if not is_admin:
+        await ctx.send("❌ You don't have permission to use this command.")
+        return
+    if amount < 0:
+        await ctx.send("❌ Amount cannot be negative.")
+        return
+    
+    # Set in database and clear legacy
+    await db.set_user_points(ctx.guild.id, member.id, amount)
+    user_id = str(member.id)
+    legacy_points[user_id] = 0
+    save_legacy_points(legacy_points)
+    
+    embed = Embed(
+        title="✅ Points Set",
+        description=f"Set {member.mention}'s points to **{amount}**",
+        color=discord.Color.blue()
+    )
+    await ctx.send(embed=embed)
+
+@bot.command(name='restartleaderboard')
+@command_lock('restartleaderboard')
+async def restart_leaderboard(ctx):
+    """Reset ALL user points - Admin only with BUTTON confirmation"""
+    admin_roles = await get_admin_roles(ctx.guild.id)
+    is_admin = any(r.id in admin_roles for r in ctx.author.roles) or is_admin_legacy(ctx.author, ctx.guild.id)
+    
+    if not is_admin:
+        await ctx.send("❌ You don't have permission to use this command.")
+        return
+    
+    # Create confirmation embed
+    embed = Embed(
+        title="⚠️ Reset Leaderboard",
+        description="**WARNING:** This will permanently delete ALL user points on this server!\n\n"
+                   "This action cannot be undone. Are you sure you want to proceed?",
+        color=0xff6b35
+    )
+    
+    # Create confirmation view
+    view = ConfirmationView(ctx.author.id, "restart_leaderboard")
+    message = await ctx.send(embed=embed, view=view)
+    
+    # Wait for user response
+    await view.wait()
+    
+    if view.result:
+        try:
+            await db.clear_all_points(ctx.guild.id)
+            legacy_points.clear()
+            save_legacy_points(legacy_points)
+            
+            success_embed = Embed(
+                title="✅ Leaderboard Reset",
+                description="The leaderboard has been reset successfully.",
+                color=0x28a745
+            )
+            await message.edit(embed=success_embed, view=None)
+        except Exception as e:
+            error_embed = Embed(
+                title="❌ Reset Failed",
+                description=f"An error occurred: {str(e)}",
+                color=0xdc3545
+            )
+            await message.edit(embed=error_embed, view=None)
+
+@bot.command(name='setupreset')
+@command_lock('setupreset')
+async def setup_reset(ctx):
+    """Reset ALL bot configurations with BUTTON confirmation - Admin only"""
+    admin_roles = await get_admin_roles(ctx.guild.id)
+    is_admin = any(r.id in admin_roles for r in ctx.author.roles) or is_admin_legacy(ctx.author, ctx.guild.id)
+    
+    if not is_admin:
+        await ctx.send("❌ You don't have permission to use this command.")
+        return
+    
+    # Create confirmation embed
+    embed = Embed(
+        title="⚠️ Reset All Configurations",
+        description="**WARNING:** This will reset ALL bot configurations including:\n"
+                   "• Admin roles\n"
+                   "• Helper, viewer, blocked, and reward roles\n"
+                   "• Ticket category and channels\n"
+                   "• Custom commands\n\n"
+                   "This action cannot be undone. Are you sure?",
+        color=0xff6b35
+    )
+    
+    # Create confirmation view
+    view = ConfirmationView(ctx.author.id, "setup_reset")
+    message = await ctx.send(embed=embed, view=view)
+    
+    # Wait for user response
+    await view.wait()
+    
+    if view.result:
+        try:
+            async with aiosqlite.connect(db.db_path) as database:
+                # Clear all configuration tables
+                await database.execute("DELETE FROM server_configs WHERE guild_id = ?", (ctx.guild.id,))
+                await database.execute("DELETE FROM admin_roles WHERE guild_id = ?", (ctx.guild.id,))
+                await database.execute("DELETE FROM point_values WHERE guild_id = ?", (ctx.guild.id,))
+                await database.execute("DELETE FROM helper_slots WHERE guild_id = ?", (ctx.guild.id,))
+                await database.execute("DELETE FROM custom_commands WHERE guild_id = ?", (ctx.guild.id,))
+                await database.execute("DELETE FROM rules WHERE guild_id = ?", (ctx.guild.id,))
+                await database.commit()
+            
+            success_embed = Embed(
+                title="✅ Configuration Reset",
+                description="All bot configurations have been reset successfully.",
+                color=0x28a745
+            )
+            await message.edit(embed=success_embed, view=None)
+        except Exception as e:
+            error_embed = Embed(
+                title="❌ Reset Failed",
+                description=f"An error occurred: {str(e)}",
+                color=0xdc3545
+            )
+            await message.edit(embed=error_embed, view=None)
+
+# Server startup (if server.py exists)
+def start_server():
+    """Start web server if available"""
+    try:
+        import server
+        if hasattr(server, 'start_server'):
+            server_thread = threading.Thread(target=server.start_server)
+            server_thread.daemon = True
+            server_thread.start()
+            logger.info("Web server started in background")
+    except ImportError:
+        logger.info("No server module found, skipping web server startup")
+    except Exception as e:
+        logger.error(f"Error starting server: {e}")
+
+if __name__ == "__main__":
+    # Start server in background
+    start_server()
+    
+    # Start the bot with all features
+    print("🚀 Starting Discord Bot with all 9 enhanced features!")
+    print("✅ FEATURE 1: Smart ticket numbering with reset")
+    print("✅ FEATURE 2: Automatic reward role assignment") 
+    print("✅ FEATURE 3: Hide/delete system with button")
+    print("✅ FEATURE 4: Requestor permission blocking")
+    print("✅ FEATURE 5: Enhanced transcripts with reward info")
+    print("✅ FEATURE 6: Paginated leaderboard system") 
+    print("✅ FEATURE 7: Full helper permissions")
+    print("✅ FEATURE 8: Requestor points configuration")
+    print("✅ FEATURE 9: Staff speak-as-bot command")
+    
+    bot.run(TOKEN)
